@@ -75,6 +75,15 @@ type fearGreedAPIResponse struct {
 	} `json:"metadata"`
 }
 
+type ToolCall struct {
+	Name  string `json:"name"`
+	Input string `json:"input"`
+}
+
+type ToolPlan struct {
+	Tools []ToolCall `json:"tools"`
+}
+
 func normalizeMarkdown(s string) string {
 	lines := strings.Split(s, "\n")
 	for i, line := range lines {
@@ -253,7 +262,34 @@ func clothingSuggestion(temp float64) string {
 	}
 }
 
-func handleWeatherTool(ctx context.Context, userInput string) (string, error) {
+func normalizeCityName(ctx context.Context, client openai.Client, raw string) string {
+	prompt := `You fix city names.
+Return ONLY the corrected city name, with no extra words.
+If you are not sure what the user meant, return an empty string.`
+
+	msgs := []openai.ChatCompletionMessageParamUnion{
+		openai.SystemMessage(prompt),
+		openai.UserMessage(raw),
+	}
+
+	params := openai.ChatCompletionNewParams{
+		Model:    "mistralai/devstral-2512:free",
+		Messages: msgs,
+	}
+
+	resp, err := client.Chat.Completions.New(ctx, params)
+	if err != nil || len(resp.Choices) == 0 {
+		return ""
+	}
+
+	text := strings.TrimSpace(resp.Choices[0].Message.Content)
+	if strings.Contains(text, "\n") {
+		text = strings.SplitN(text, "\n", 2)[0]
+	}
+	return strings.TrimSpace(text)
+}
+
+func handleWeatherTool(ctx context.Context, client openai.Client, userInput string) (string, error) {
 	fmt.Println(colorGray + "Using weather tool… (location + Open‑Meteo)" + colorReset)
 
 	var (
@@ -263,14 +299,32 @@ func handleWeatherTool(ctx context.Context, userInput string) (string, error) {
 		lat, lon    float64
 	)
 
-	// Very simple "in <city>" extractor, e.g. "weather in London"
-	l := strings.ToLower(userInput)
-	if idx := strings.Index(l, " in "); idx != -1 {
+	lower := strings.ToLower(userInput)
+
+	// First try pattern: "... in <city>"
+	if idx := strings.Index(lower, " in "); idx != -1 {
 		rest := strings.TrimSpace(userInput[idx+4:])
 		if rest != "" {
 			fields := strings.Fields(rest)
 			if len(fields) > 0 {
 				cityName = fields[0]
+			}
+		}
+	}
+
+	// If still no city, try a simple heuristic: first non-stopword token
+	if cityName == "" {
+		stop := map[string]bool{
+			"what": true, "whats": true, "what's": true,
+			"is": true, "the": true, "today": true, "today's": true, "todays": true,
+			"can": true, "u": true, "you": true, "tell": true, "me": true,
+			"please": true, "current": true, "weather": true, "temperature": true,
+			"like": true, "now": true, "in": true,
+		}
+		for _, tok := range strings.Fields(lower) {
+			if !stop[tok] {
+				cityName = tok
+				break
 			}
 		}
 	}
@@ -281,10 +335,19 @@ func handleWeatherTool(ctx context.Context, userInput string) (string, error) {
 			r := geo.Results[0]
 			lat, lon = r.Latitude, r.Longitude
 			displayCity, displayCtry = r.Name, r.Country
+		} else {
+			if fixed := normalizeCityName(ctx, client, cityName); fixed != "" && !strings.EqualFold(fixed, cityName) {
+				geo2, err2 := geocodeCity(ctx, fixed)
+				if err2 == nil && len(geo2.Results) > 0 {
+					r := geo2.Results[0]
+					lat, lon = r.Latitude, r.Longitude
+					displayCity, displayCtry = r.Name, r.Country
+				}
+			}
 		}
 	}
 
-	// Fallback to IP-based location if we couldn't geocode a city
+	// Use IP-based location only when no usable city could be resolved
 	if displayCity == "" {
 		loc, err := getLocation(ctx)
 		if err != nil {
@@ -411,6 +474,72 @@ func handleFearGreedTool(ctx context.Context) (string, error) {
 	), nil
 }
 
+func extractJSON(text string) string {
+	text = strings.TrimSpace(text)
+	if strings.HasPrefix(text, "```json") {
+		start := strings.Index(text, "```json") + 7
+		end := strings.Index(text[start:], "```")
+		if end != -1 {
+			return strings.TrimSpace(text[start : start+end])
+		}
+	}
+	if strings.HasPrefix(text, "```") {
+		start := strings.Index(text, "```") + 3
+		end := strings.Index(text[start:], "```")
+		if end != -1 {
+			return strings.TrimSpace(text[start : start+end])
+		}
+	}
+	start := strings.Index(text, "{")
+	end := strings.LastIndex(text, "}")
+	if start != -1 && end != -1 && end > start {
+		return text[start : end+1]
+	}
+	return text
+}
+
+func planTools(ctx context.Context, client openai.Client, model, userInput string) (*ToolPlan, error) {
+	systemPrompt := `You are a tool selector. Return ONLY valid JSON, no other text.
+
+Available tools:
+- "weather": Get weather for a location. Input: user's full question.
+- "crypto": Get crypto prices (bitcoin/btc, ethereum/eth, avalanche/avax, binance/bnb). Input: user's full question.
+- "fear_greed": Get crypto Fear & Greed Index. Input: "" (empty string).
+
+Return JSON format:
+{"tools":[{"name":"weather","input":"..."},{"name":"crypto","input":"..."},{"name":"fear_greed","input":""}]}
+
+If no tools needed, return: {"tools":[]}`
+
+	msgs := []openai.ChatCompletionMessageParamUnion{
+		openai.SystemMessage(systemPrompt),
+		openai.UserMessage(userInput),
+	}
+
+	params := openai.ChatCompletionNewParams{
+		Model:    model,
+		Messages: msgs,
+	}
+
+	resp, err := client.Chat.Completions.New(ctx, params)
+	if err != nil {
+		return nil, err
+	}
+
+	rawText := strings.TrimSpace(resp.Choices[0].Message.Content)
+	if rawText == "" {
+		return &ToolPlan{Tools: []ToolCall{}}, nil
+	}
+
+	jsonText := extractJSON(rawText)
+	var plan ToolPlan
+	if err := json.Unmarshal([]byte(jsonText), &plan); err != nil {
+		return &ToolPlan{Tools: []ToolCall{}}, nil
+	}
+
+	return &plan, nil
+}
+
 func main() {
 	if err := godotenv.Load(".env"); err != nil {
 		fmt.Println(colorYellow + "⚠  Could not find .env file – make sure OPENROUTER_API_KEY is set." + colorReset)
@@ -424,7 +553,7 @@ func main() {
 	}
 
 	baseURL := "https://openrouter.ai/api/v1"
-	model := "mistralai/devstral-2512:free"
+	model := "x-ai/grok-code-fast-1"
 
 	client := openai.NewClient(
 		option.WithBaseURL(baseURL),
@@ -478,30 +607,45 @@ func main() {
 
 		messages = append(messages, openai.UserMessage(input))
 
-		if isWeatherQuery(input) {
-			toolSummary, err := handleWeatherTool(ctx, input)
-			if err != nil {
-				fmt.Println(colorRed + "✖ Weather tool error: " + err.Error() + colorReset)
-			} else {
-				messages = append(messages, openai.AssistantMessage("Tool result (weather):\n"+toolSummary))
-			}
-		}
+		plan, err := planTools(ctx, client, model, input)
+		if err != nil {
+			fmt.Println(colorRed + "✖ Tool planning error: " + err.Error() + colorReset)
+		} else if plan != nil && len(plan.Tools) > 0 {
+			var toolOutputs []string
 
-		if isCryptoPriceQuery(input) {
-			toolSummary, err := handleCryptoTool(ctx, input)
-			if err != nil {
-				fmt.Println(colorRed + "✖ Crypto price tool error: " + err.Error() + colorReset)
-			} else {
-				messages = append(messages, openai.AssistantMessage("Tool result (crypto price):\n"+toolSummary))
+			for _, tc := range plan.Tools {
+				switch tc.Name {
+				case "weather":
+					out, err := handleWeatherTool(ctx, client, tc.Input)
+					if err != nil {
+						toolOutputs = append(toolOutputs, "Weather tool error: "+err.Error())
+					} else {
+						toolOutputs = append(toolOutputs, out)
+					}
+				case "crypto":
+					out, err := handleCryptoTool(ctx, tc.Input)
+					if err != nil {
+						toolOutputs = append(toolOutputs, "Crypto price tool error: "+err.Error())
+					} else {
+						toolOutputs = append(toolOutputs, out)
+					}
+				case "fear_greed":
+					out, err := handleFearGreedTool(ctx)
+					if err != nil {
+						toolOutputs = append(toolOutputs, "Fear & Greed tool error: "+err.Error())
+					} else {
+						toolOutputs = append(toolOutputs, out)
+					}
+				}
 			}
-		}
 
-		if isFearGreedQuery(input) {
-			toolSummary, err := handleFearGreedTool(ctx)
-			if err != nil {
-				fmt.Println(colorRed + "✖ Fear & Greed tool error: " + err.Error() + colorReset)
-			} else {
-				messages = append(messages, openai.AssistantMessage("Tool result (Fear & Greed Index):\n"+toolSummary))
+			if len(toolOutputs) > 0 {
+				summary := strings.Join(toolOutputs, "\n\n")
+				messages = append(messages, openai.AssistantMessage(
+					"Here is data from external tools related to the last user question:\n\n"+
+						summary+
+						"\n\nUsing only this data and the conversation so far, answer the user's question in natural language. Do not repeat this block verbatim and do not mention tools.",
+				))
 			}
 		}
 

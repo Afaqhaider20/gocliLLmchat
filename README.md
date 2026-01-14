@@ -81,19 +81,20 @@ Then you can type directly into the prompt:
 
 ### Tool-style Integrations
 
-This project implements a very lightweight, manual version of “tool calling”:
+This project implements a very lightweight version of “tool calling” driven by the **LLM itself**:
 
-- The CLI inspects the **user message**.
-- When it detects certain patterns, it calls HTTP APIs, then:
-  - Stores the results in the conversation as an assistant message.
-  - Lets the LLM answer the user, using that extra context.
+- For each user message, a small **planner prompt** asks the model which tools (if any) to use.
+- The model returns a tiny JSON **tool plan** (e.g. use `weather`, `crypto`, `fear_greed`).
+- Go executes those tools (HTTP calls), then feeds the results back into the conversation.
+- A final LLM call answers the user in natural language based on the tool outputs.
 
 #### Weather & Clothing
 
 - Uses:
-  - `http://ip-api.com/json/` to approximate your location from IP.
-  - `https://geocoding-api.open-meteo.com/v1/search` for queries like `weather in London`.
+  - `https://geocoding-api.open-meteo.com/v1/search` to resolve city names like `Lahore`, `Stockholm`, or phrases like `weather in London` into latitude/longitude.
+  - `http://ip-api.com/json/` **only as a fallback** when no city is mentioned.
   - `https://api.open-meteo.com/v1/forecast` for current temperature and wind.
+- The model decides when to call the weather tool; the tool returns structured weather data, and the LLM turns it into a friendly answer (optionally including clothing suggestions).
 - Example prompts:
   - `what's today's weather?`
   - `what's the weather in london and should I wear a jacket?`
@@ -101,7 +102,7 @@ This project implements a very lightweight, manual version of “tool calling”
 #### Crypto Prices (CoinGecko)
 
 - Uses `https://api.coingecko.com/api/v3/simple/price` to fetch USD prices.
-- Supports multiple coins in a single question:
+- Supports **multiple coins in a single question** (planned by the LLM, executed in one API call):
   - Bitcoin (`bitcoin`, `btc`)
   - Ethereum (`ethereum`, `eth`)
   - Avalanche (`avalanche`, `avax`)
